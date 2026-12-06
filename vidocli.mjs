@@ -16,12 +16,15 @@ import { pathToFileURL } from "node:url";
 const SERVER_URL = "http://127.0.0.1:6666/v1/chat/completions";
 const MODEL_ID = "/root/models/qwen-coder-1.5b-abliterated-Q4_K_M.gguf";
 const WORKSPACE = process.cwd(); // directory the agent works on (set at launch)
-const MAX_STEPS = 6;
+const MAX_STEPS = 12;
 const REQUEST_TIMEOUT = 120; // seconds
 const TOOL_OUTPUT_MAX = 4000; // chars, truncate with "...[truncated]"
 const SHELL_TIMEOUT = 30; // seconds per run_shell call
 const READ_FILE_MAX = 8000; // chars returned by read_file
 const AGENT_DEBUG = process.env.AGENT_DEBUG === "1";
+const AUTO_APPROVE = /^(1|true|yes)$/i.test(
+  process.env.VIDOCLI_AUTO_APPROVE || ""
+);
 
 const SYSTEM_PROMPT = `You are a terminal agent. The human speaks in plain English. Figure out what
 they want and use the tools to do it.
@@ -35,11 +38,15 @@ To call a tool, respond with EXACTLY this format and nothing else:
 Rules:
 
 · One tool per turn. No markdown fences. No explanation around the call.
+· There is no answer, respond, or reply tool. To talk to the human, write plain
+  text only — never put speech inside a tool call or JSON. Plain text ends the
+  task and is shown to the human as your reply.
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
-· If the request requires running something, use run_shell.
+· If the request requires running something, use run_shell. Never call
+  run_shell for greetings, small talk, echo, or a test message.
 · If the request is answerable in plain text, reply with just that text and no
-  tool block — that ends the task.
+  tool block — that ends the task. Keep replies short and conversational.
 · If you need to chain actions ("create X then run it"), do them across multiple
   turns: one tool call per turn, review the result, decide the next step.
 · Never invent file contents. If unsure, read the file first.
@@ -161,26 +168,74 @@ function decode(blob) {
   }
 }
 
-export function parseToolCall(content) {
-  if (typeof content !== "string" || !content.trim()) return null;
-
-  let match = content.match(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/);
-  if (match) {
-    const call = decode(match[1]);
-    if (call) return call;
+function scanJsonCalls(text) {
+  const calls = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && " \t\r\n,;".includes(text[index])) index += 1;
+    if (index >= text.length) break;
+    if (text[index] !== "{") return [];
+    const start = index;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (; index < text.length; index += 1) {
+      const ch = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          index += 1;
+          break;
+        }
+      }
+    }
+    if (depth !== 0) return [];
+    const call = decode(text.slice(start, index));
+    if (!call) return [];
+    calls.push(call);
   }
+  return calls;
+}
 
-  match = content.match(/```[A-Za-z0-9_+.-]*\s*(\{[\s\S]*?\})\s*```/);
-  if (match) {
-    const call = decode(match[1]);
-    if (call) return call;
-  }
+export function parseToolCalls(content) {
+  if (typeof content !== "string" || !content.trim()) return [];
 
+  const tagged = [...content.matchAll(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/g)];
+  const fromTags = tagged.map((match) => decode(match[1])).filter(Boolean);
+  if (fromTags.length) return fromTags;
+
+  const fenced = [...content.matchAll(/```[A-Za-z0-9_+.-]*\s*([\s\S]*?)\s*```/g)];
+  const fromFences = fenced.flatMap((match) => {
+    const inner = match[1].trim();
+    return inner ? parseToolCalls(inner) : [];
+  });
+  if (fromFences.length) return fromFences;
+
+  const stripped = content.trim();
+  let value;
   try {
-    return normalizeCall(JSON.parse(content.trim()));
+    value = JSON.parse(stripped);
   } catch {
-    return null;
+    return scanJsonCalls(stripped);
   }
+  if (Array.isArray(value)) {
+    return value.map(normalizeCall).filter(Boolean);
+  }
+  const call = normalizeCall(value);
+  return call ? [call] : [];
+}
+
+export function parseToolCall(content) {
+  const calls = parseToolCalls(content);
+  return calls.length ? calls[0] : null;
 }
 
 export function callFromNativeToolCalls(message) {
@@ -249,6 +304,10 @@ function toolWriteFile(args) {
 }
 
 function approve(cmd) {
+  if (AUTO_APPROVE) {
+    console.log(`\n▶ AUTO-APPROVE: ${cmd}`);
+    return Promise.resolve(true);
+  }
   return new Promise((resolve) => {
     const rl = readline.createInterface({
       input: process.stdin,
@@ -314,7 +373,10 @@ async function runTool(name, args) {
       case "run_shell":
         return await toolRunShell(args);
       default:
-        return `ERROR: unknown tool '${name}'`;
+        return (
+          `ERROR: unknown tool '${name}'. Available tools: ${TOOLS.map((tool) => tool.function.name).join(", ")}. ` +
+          "To talk to the human, reply in plain text with no tool call."
+        );
     }
   } catch (error) {
     return `ERROR: ${error && error.message ? error.message : error}`;
@@ -405,11 +467,34 @@ function callModel(messages) {
 const NO_ANSWER =
   /^\(?(?:no|none|nothing)[\s_-]*(?:tool[\s_-]*calls?|tools)\)?[.!]?$/i;
 
+const TOOL_JSON = /^\s*[\{\[][\s\S]*"name"\s*:/;
+const FENCED_TOOL_JSON = /^\s*```[A-Za-z0-9_+.-]*\s*[\{\[]/;
+const TOOL_TAG = /^\s*<tool_call>/;
+const ANSWER_NAMES = new Set(["answer", "respond", "reply", "say"]);
+
 export function cleanAnswer(content) {
   let text = String(content || "").trim();
   text = text.replace(/^[✅✔☑\ufe0f\s]+/, "");
-  if (!text || NO_ANSWER.test(text)) return "";
+  if (!text || NO_ANSWER.test(text) || TOOL_JSON.test(text)) return "";
+  if (FENCED_TOOL_JSON.test(text) || TOOL_TAG.test(text)) return "";
   return text;
+}
+
+function spokenAnswer(call) {
+  if (!ANSWER_NAMES.has(String(call.name).toLowerCase())) return "";
+  const args = call.arguments || {};
+  for (const key of ["message", "answer", "text", "content"]) {
+    if (typeof args[key] === "string" && args[key].trim()) return args[key].trim();
+  }
+  return "";
+}
+
+function finalLine(text) {
+  const marker =
+    process.stdout.isTTY && !process.env.NO_COLOR
+      ? "\x1b[32m>>\x1b[0m "
+      : ">> ";
+  return marker + text;
 }
 
 function preview(text, limit = 200) {
@@ -429,6 +514,7 @@ async function main(argv) {
   ];
 
   let nudged = false;
+  const completedWrites = new Set();
   for (let step = 0; step < MAX_STEPS; step += 1) {
     let message;
     try {
@@ -448,13 +534,16 @@ async function main(argv) {
       console.log("--- end raw output ---");
     }
 
-    const call =
-      parseToolCall(content) || callFromNativeToolCalls(message);
+    const calls = parseToolCalls(content);
+    if (!calls.length) {
+      const native = callFromNativeToolCalls(message);
+      if (native) calls.push(native);
+    }
 
-    if (!call) {
+    if (!calls.length) {
       const answer = cleanAnswer(content);
       if (answer) {
-        console.log("✅ " + answer);
+        console.log(finalLine(answer));
         return 0;
       }
       if (!nudged && step + 1 < MAX_STEPS) {
@@ -472,19 +561,53 @@ async function main(argv) {
       return 0;
     }
 
-    console.log(
-      `[${step + 1}] ${call.name}(${JSON.stringify(call.arguments)})`
-    );
-    const result = await runTool(call.name, call.arguments);
-    console.log("    -> " + preview(result));
+    const spoken = calls.map(spokenAnswer);
+    const realCalls = calls.filter((call, index) => !spoken[index]);
+    if (!realCalls.length) {
+      const answer = spoken.find(Boolean);
+      if (answer) {
+        console.log(finalLine(answer));
+        return 0;
+      }
+    }
+
+    const results = [];
+    for (let index = 0; index < realCalls.length; index += 1) {
+      const call = realCalls[index];
+      const label = realCalls.length > 1 ? `${step + 1}.${index + 1}` : `${step + 1}`;
+      console.log(`[${label}] ${call.name}(${JSON.stringify(call.arguments)})`);
+      const writeKey =
+        call.name === "write_file"
+          ? JSON.stringify([call.arguments.path, call.arguments.content])
+          : null;
+      let result;
+      if (writeKey !== null && completedWrites.has(writeKey)) {
+        result =
+          `already wrote ${call.arguments.path} with this exact content; no change. ` +
+          "The task is done — reply with a plain-text summary instead of repeating calls.";
+      } else {
+        result = await runTool(call.name, call.arguments);
+        if (writeKey !== null && !result.startsWith("ERROR")) {
+          completedWrites.add(writeKey);
+        }
+      }
+      console.log("    -> " + preview(result));
+      results.push(result);
+    }
 
     messages.push({
       role: "assistant",
-      content: content || JSON.stringify(call),
+      content: content || JSON.stringify(realCalls[0]),
     });
     messages.push({
       role: "user",
-      content: `<tool_response>\n${result}\n</tool_response>`,
+      content:
+        results
+          .map((result) => `<tool_response>\n${result}\n</tool_response>`)
+          .join("\n") +
+        (realCalls.length > 1
+          ? "\nAll tool calls above completed. If the task is finished, reply now with one plain-text sentence; do not repeat calls."
+          : ""),
     });
   }
 

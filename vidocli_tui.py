@@ -125,10 +125,11 @@ class Tui:
         self.status = ""
         self.alive = True
         self.use_color = False
+        self.green_attr = curses.A_BOLD
         self.gradient_steps = 2
         self.background = -1
         self.pair_cache = {}
-        self.next_pair = 1
+        self.next_pair = 2  # pair 1 is reserved for the green response marker
 
         self.prompts = queue.Queue()
         self.events = queue.Queue()
@@ -184,6 +185,11 @@ class Tui:
         except curses.error:
             self.background = 0
         self.use_color = True
+        try:
+            curses.init_pair(1, curses.COLOR_GREEN, self.background)
+            self.green_attr = curses.color_pair(1) | curses.A_BOLD
+        except curses.error:
+            pass
         # One pair per gradient step; keep well inside COLOR_PAIRS.
         self.gradient_steps = max(2, min(240, curses.COLOR_PAIRS - 2))
 
@@ -255,6 +261,9 @@ class Tui:
             self.events.put(("done", rc))
 
     def _approve(self, cmd):
+        if os.environ.get("VIDOCLI_AUTO_APPROVE", "").lower() in ("1", "true", "yes"):
+            self.events.put(("info", "▶ auto-approved: " + cmd))
+            return True
         event = threading.Event()
         box = {"ok": False}
         self.events.put(("approve", cmd, event, box))
@@ -271,12 +280,12 @@ class Tui:
             kind = event[0]
             if kind == "call":
                 _, step, name, arguments = event
-                self.lines.append("[%d] %s(%s)" % (step, name, arguments))
+                self.lines.append("[%s] %s(%s)" % (step, name, arguments))
             elif kind == "result":
                 self._block("    -> ", event[1])
             elif kind == "final":
                 if event[1]:
-                    self._block("✅ ", event[1])
+                    self._block(">> ", event[1])
             elif kind == "retry":
                 self.status = "model gave no answer — retrying"
             elif kind == "empty":
@@ -289,6 +298,8 @@ class Tui:
                 self.lines.append("--- raw model output ---")
                 self.lines.extend(str(event[1]).splitlines())
                 self.lines.append("--- end raw output ---")
+            elif kind == "info":
+                self.lines.append(str(event[1]))
             elif kind == "start":
                 self.queued = max(0, self.queued - 1)
                 self.running += 1
@@ -355,7 +366,11 @@ class Tui:
         for line in self.lines:
             wrapped.extend(wrap(line, width - 2))
         for offset, line in enumerate(wrapped[-area:] if area > 0 else []):
-            self._put(row + offset, 1, line)
+            if line.startswith(">> "):
+                self._put(row + offset, 1, ">>", self.green_attr)
+                self._put(row + offset, 4, line[3:])
+            else:
+                self._put(row + offset, 1, line)
 
         self._draw_input(height, width)
         self._draw_hint(height, width)

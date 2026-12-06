@@ -23,12 +23,15 @@ MODEL_ID = "/root/models/qwen-coder-1.5b-abliterated-Q4_K_M.gguf"
 WORKSPACE = os.getcwd()             # directory the agent works on (set at launch)
 TOOLS_DIR = os.path.expanduser("~/tools")  # extra read-only context root
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
-MAX_STEPS = 6
+MAX_STEPS = 12
 REQUEST_TIMEOUT = 120      # seconds
 TOOL_OUTPUT_MAX = 4000     # chars, truncate with "...[truncated]"
 SHELL_TIMEOUT = 30         # seconds per run_shell call
 READ_FILE_MAX = 8000       # chars returned by read_file
 AGENT_DEBUG = os.environ.get("AGENT_DEBUG") == "1"
+AUTO_APPROVE = os.environ.get("VIDOCLI_AUTO_APPROVE", "").lower() in (
+    "1", "true", "yes"
+)
 
 SYSTEM_PROMPT = """You are a terminal agent. The human speaks in plain English. Figure out what
 they want and use the tools to do it.
@@ -42,11 +45,15 @@ To call a tool, respond with EXACTLY this format and nothing else:
 Rules:
 
 · One tool per turn. No markdown fences. No explanation around the call.
+· There is no answer, respond, or reply tool. To talk to the human, write plain
+  text only — never put speech inside a tool call or JSON. Plain text ends the
+  task and is shown to the human as your reply.
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
-· If the request requires running something, use run_shell.
+· If the request requires running something, use run_shell. Never call
+  run_shell for greetings, small talk, echo, or a test message.
 · If the request is answerable in plain text, reply with just that text and no
-  tool block — that ends the task.
+  tool block — that ends the task. Keep replies short and conversational.
 · If you need to chain actions ("create X then run it"), do them across multiple
   turns: one tool call per turn, review the result, decide the next step.
 · Never invent file contents. If unsure, read the file first.
@@ -176,32 +183,73 @@ def normalize_call(value):
     return {"name": name.strip(), "arguments": arguments}
 
 
-def parse_tool_call(content):
-    """Parse one tool call out of `content` in any of the model's formats.
+def _scan_json_calls(text):
+    """Decode a run of concatenated JSON objects, or return [] if it is prose."""
+    decoder = json.JSONDecoder()
+    calls = []
+    index = 0
+    while index < len(text):
+        while index < len(text) and text[index] in " \t\r\n,;":
+            index += 1
+        if index >= len(text):
+            break
+        if text[index] != "{":
+            return []
+        try:
+            value, index = decoder.raw_decode(text, index)
+        except ValueError:
+            return []
+        call = normalize_call(value)
+        if not call:
+            return []
+        calls.append(call)
+    return calls
 
-    Order: <tool_call> block, fenced code block, bare JSON, otherwise None.
+
+def parse_tool_calls(content):
+    """Parse every tool call in a reply, in the order the model wrote them.
+
+    Handles several <tool_call> blocks, several fenced blocks, a JSON array,
+    and concatenated bare JSON objects (a common small-model failure mode).
     """
     if not isinstance(content, str) or not content.strip():
-        return None
+        return []
 
-    match = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", content, re.DOTALL)
-    if match:
+    calls = []
+    for match in re.finditer(
+        r"<tool_call>\s*(\{.*?\})\s*</tool_call>", content, re.DOTALL
+    ):
         call = _decode(match.group(1))
         if call:
-            return call
+            calls.append(call)
+    if calls:
+        return calls
 
-    match = re.search(
-        r"```[A-Za-z0-9_+.-]*\s*(\{.*?\})\s*```", content, re.DOTALL
-    )
-    if match:
-        call = _decode(match.group(1))
-        if call:
-            return call
+    for match in re.finditer(
+        r"```[A-Za-z0-9_+.-]*\s*(.*?)\s*```", content, re.DOTALL
+    ):
+        inner = match.group(1).strip()
+        if inner:
+            calls.extend(parse_tool_calls(inner))
+    if calls:
+        return calls
 
+    stripped = content.strip()
     try:
-        return normalize_call(json.loads(content.strip()))
+        value = json.loads(stripped)
     except (ValueError, TypeError):
-        return None
+        return _scan_json_calls(stripped)
+    if isinstance(value, list):
+        decoded = [normalize_call(item) for item in value]
+        return [call for call in decoded if call]
+    call = normalize_call(value)
+    return [call] if call else []
+
+
+def parse_tool_call(content):
+    """Parse the first tool call in `content`, or return None."""
+    calls = parse_tool_calls(content)
+    return calls[0] if calls else None
 
 
 def _decode(blob):
@@ -215,15 +263,40 @@ _NO_ANSWER = re.compile(
     r"^\(?(?:no|none|nothing)[\s_-]*(?:tool[\s_-]*calls?|tools)\)?[.!]?$",
     re.IGNORECASE,
 )
+_TOOL_JSON = re.compile(r'^\s*[\{\[].*"name"\s*:', re.DOTALL)
+_FENCED_TOOL_JSON = re.compile(
+    r'^\s*```[A-Za-z0-9_+.-]*\s*[\{\[]', re.DOTALL
+)
+_TOOL_TAG = re.compile(r"^\s*<tool_call>", re.DOTALL)
+_ANSWER_NAMES = {"answer", "respond", "reply", "say"}
 
 
 def clean_answer(content):
-    """Drop decoration and placeholder replies such as 'NO tool call'."""
+    """Drop decoration, placeholders, and unparsed tool JSON."""
     text = (content or "").strip()
     text = re.sub(r"^[✅✔☑\ufe0f\s]+", "", text)
-    if not text or _NO_ANSWER.match(text):
+    if (
+        not text
+        or _NO_ANSWER.match(text)
+        or _TOOL_JSON.match(text)
+        or _FENCED_TOOL_JSON.match(text)
+        or _TOOL_TAG.match(text)
+    ):
         return ""
     return text
+
+
+def spoken_answer(call):
+    """Return the message if the model used an answer-like pseudo-tool."""
+    name = call.get("name", "").lower()
+    if name not in _ANSWER_NAMES:
+        return ""
+    arguments = call.get("arguments") or {}
+    for key in ("message", "answer", "text", "content"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def call_from_native_tool_calls(message):
@@ -306,6 +379,9 @@ def tool_write_file(arguments):
 
 
 def _approved(cmd):
+    if AUTO_APPROVE:
+        print("\n▶ AUTO-APPROVE: %s" % cmd)
+        return True
     print("\n⚠️  RUN: %s" % cmd)
     print("approve? [y/N]")
     sys.stdout.flush()
@@ -349,7 +425,11 @@ def run_tool(name, arguments, approve=None):
             return tool_write_file(arguments)
         if name == "run_shell":
             return tool_run_shell(arguments, approve)
-        return "ERROR: unknown tool %r" % name
+        available = ", ".join(tool["function"]["name"] for tool in TOOLS)
+        return (
+            "ERROR: unknown tool %r. Available tools: %s. To talk to the human, "
+            "reply in plain text with no tool call." % (name, available)
+        )
     except Exception as exc:  # never raise into the loop
         return "ERROR: %s" % exc
 
@@ -412,6 +492,7 @@ def run_task(task, emit, approve=None):
     ]
 
     nudged = False
+    completed_writes = set()
     for step in range(MAX_STEPS):
         try:
             message = call_model(messages)
@@ -423,9 +504,13 @@ def run_task(task, emit, approve=None):
         if AGENT_DEBUG:
             emit("debug", content)
 
-        call = parse_tool_call(content) or call_from_native_tool_calls(message)
+        calls = parse_tool_calls(content)
+        if not calls:
+            native = call_from_native_tool_calls(message)
+            if native:
+                calls = [native]
 
-        if not call:
+        if not calls:
             answer = clean_answer(content)
             if answer:
                 emit("final", answer)
@@ -449,22 +534,68 @@ def run_task(task, emit, approve=None):
             emit("empty")
             return 0
 
-        emit("call", step + 1, call["name"], json.dumps(call["arguments"]))
-        result = run_tool(call["name"], call["arguments"], approve)
-        emit("result", result)
+        spoken = [spoken_answer(call) for call in calls]
+        real_calls = [call for call, words in zip(calls, spoken) if not words]
+        if not real_calls:
+            answer = next((words for words in spoken if words), "")
+            if answer:
+                emit("final", answer)
+                return 0
+
+        results = []
+        for index, call in enumerate(real_calls):
+            label = str(step + 1)
+            if len(real_calls) > 1:
+                label = "%s.%d" % (label, index + 1)
+            emit("call", label, call["name"], json.dumps(call["arguments"]))
+            write_key = None
+            if call["name"] == "write_file":
+                args = call["arguments"]
+                write_key = (args.get("path"), args.get("content"))
+            if write_key is not None and write_key in completed_writes:
+                result = (
+                    "already wrote %s with this exact content; no change. "
+                    "The task is done — reply with a plain-text summary instead "
+                    "of repeating calls." % call["arguments"].get("path")
+                )
+            else:
+                result = run_tool(call["name"], call["arguments"], approve)
+                if write_key is not None and not result.startswith("ERROR"):
+                    completed_writes.add(write_key)
+            emit("result", result)
+            results.append(result)
 
         messages.append(
             {
                 "role": "assistant",
-                "content": content or json.dumps(call),
+                "content": content or json.dumps(real_calls[0]),
             }
         )
         messages.append(
-            {"role": "user", "content": "<tool_response>\n%s\n</tool_response>" % result}
+            {
+                "role": "user",
+                "content": "\n".join(
+                    "<tool_response>\n%s\n</tool_response>" % result
+                    for result in results
+                )
+                + (
+                    "\nAll tool calls above completed. If the task is finished, "
+                    "reply now with one plain-text sentence; do not repeat calls."
+                    if len(real_calls) > 1
+                    else ""
+                ),
+            }
         )
 
     emit("maxsteps")
     return 0
+
+
+def _final_line(text):
+    marker = ">> "
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        marker = "\033[32m>>\033[0m "
+    return marker + text
 
 
 def cli_emit(kind, *args):
@@ -474,11 +605,11 @@ def cli_emit(kind, *args):
         print(args[0])
         print("--- end raw output ---")
     elif kind == "call":
-        print("[%d] %s(%s)" % args)
+        print("[%s] %s(%s)" % args)
     elif kind == "result":
         print("    -> " + preview(args[0]))
     elif kind == "final":
-        print("✅ " + args[0])
+        print(_final_line(args[0]))
     elif kind == "empty":
         print("⚠️  model returned no answer", file=sys.stderr)
     elif kind == "retry":

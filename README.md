@@ -116,7 +116,9 @@ applications under `~/tools` with absolute paths for context. That tree is
 read-only; `write_file` and `run_shell` stay inside the current workspace.
 
 A `run_shell` call raises `RUN: <cmd>  [y]es / [n]o` on the bottom line; only
-`y` executes it. The Node client does not include the TUI; it stays one-shot.
+`y` executes it. Set `VIDOCLI_AUTO_APPROVE=1` to skip the prompt for trusted
+sessions (see Safety). The Node client does not include the TUI; it stays
+one-shot.
 
 ## One-shot usage
 
@@ -146,7 +148,7 @@ Every step is printed so you can follow along:
 [1] list_dir({"path": "."})
     -> README.md
        a.py
-✅ I found README.md and a.py in the current directory.
+>> I found README.md and a.py in the current directory.
 ```
 
 Set `AGENT_DEBUG=1` to dump the model's raw `content` before parsing:
@@ -180,14 +182,20 @@ markdown fence instead. `parse_tool_call` accepts all of these, in this order:
 4. **Native `message.tool_calls`** — if the server already parsed the call into
    OpenAI tool-call objects, the first one is used.
 
-If none of these match, the reply is treated as the final answer and the agent
-exits `0`. Arguments may be an object or a JSON-encoded string. It also does
-not care about whitespace/newlines around the JSON.
+Consecutive calls in one reply are accepted too: several `<tool_call>` blocks,
+a JSON array, or concatenated bare JSON objects. They run in order and all of
+their results are fed back together.
+
+A reply made only of tool JSON that cannot be parsed is never shown as the
+final answer; the agent nudges the model to retry instead. A call to a
+non-existent `answer`/`respond`/`reply` tool is treated as speech and printed
+as plain text. Arguments may be an object or a JSON-encoded string; whitespace
+and newlines around the JSON do not matter.
 
 Run the unit tests:
 
 ```sh
-python3 test_parser.py    # 8 cases: tag, fence (json/no tag), bare, plain text, native
+python3 test_parser.py    # 14 cases: tag, fence, bare, batch, plain text, native
 ```
 
 ## Adding a tool
@@ -229,8 +237,9 @@ going through `_resolve` / `resolvePath` (the realpath check).
 - `run_shell` always shows the command before running it: `⚠️  RUN: <cmd>` /
   `approve? [y/N]` on stdin in one-shot mode, or `RUN: <cmd>  [y]es / [n]o` on
   the TUI's bottom line. Only `y` executes. Anything else returns
-  `user rejected` as the tool result, and the model can adapt. There is no
-  environment variable to skip this.
+  `user rejected` as the tool result, and the model can adapt.
+- `VIDOCLI_AUTO_APPROVE=1` (also `true`/`yes`) skips the shell prompt and runs
+  every command. It is meant for container/scratch work, not a normal shell.
 - `write_file` and `list_dir`/`read_file` do not prompt: files are recoverable,
   shell commands are not (by design).
 - Tool paths are realpath-checked: relative paths and writes stay under
@@ -243,7 +252,7 @@ going through `_resolve` / `resolvePath` (the realpath check).
 
 - The 1.5B model makes roughly one wrong tool call per three-step task. The
   parser tolerates format errors, not bad intent.
-- `MAX_STEPS = 6` caps runaway loops; when hit, the agent prints
+- `MAX_STEPS = 12` caps runaway loops; when hit, the agent prints
   `⚠️  hit max steps without finishing` and exits `0`.
 - At ~7 t/s generation, a three-step task takes roughly 30–60s.
 - Placeholder replies such as `NO tool call` (and empty replies) are not echoed.
