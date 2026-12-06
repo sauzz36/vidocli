@@ -43,8 +43,17 @@ Rules:
   task and is shown to the human as your reply.
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
-· If the request requires running something, use run_shell. Never call
-  run_shell for greetings, small talk, echo, or a test message.
+· Before modifying an existing file, read it first with read_file.
+· When the human asks to create, make, write, build, generate, fix, refine,
+  update, or change a file or script, call write_file with the complete file
+  content. Never paste the file contents into the chat as your answer.
+· Do not run or test a script unless the human explicitly asks to run, test,
+  or execute it. Creating a file does not imply running it.
+· If the task says to run, test, or execute a file, create it with write_file
+  first. Never run a file that does not exist yet.
+· Use run_shell for running or testing after files exist, inspecting output, or
+  commands that do not create files. Never use it for greetings, small talk,
+  echo, or a test message.
 · If the request is answerable in plain text, reply with just that text and no
   tool block — that ends the task. Keep replies short and conversational.
 · If you need to chain actions ("create X then run it"), do them across multiple
@@ -386,7 +395,7 @@ async function runTool(name, args) {
 // ---------------------------------------------------------------------------
 // SERVER
 // ---------------------------------------------------------------------------
-function callModel(messages) {
+function callModel(messages, onDelta = null) {
   const payload = JSON.stringify({
     model: MODEL_ID,
     messages,
@@ -395,7 +404,7 @@ function callModel(messages) {
     // Default temperature (0.8) makes the 1.5B model invent writes on
     // read-only tasks; a low value keeps tool choice closer to the request.
     temperature: 0.2,
-    stream: false,
+    stream: Boolean(onDelta),
   });
   const url = new URL(SERVER_URL);
 
@@ -413,6 +422,74 @@ function callModel(messages) {
         },
       },
       (response) => {
+        if (onDelta) {
+          let buffer = "";
+          let raw = "";
+          const parts = [];
+          const natives = {};
+          response.setEncoding("utf8");
+          const handleLine = (line) => {
+            line = line.trim();
+            if (!line.startsWith("data:")) return;
+            const data = line.slice(5).trim();
+            if (data === "[DONE]") return;
+            let event;
+            try {
+              event = JSON.parse(data);
+            } catch {
+              return;
+            }
+            const choice = event.choices && event.choices[0];
+            const delta = (choice && choice.delta) || {};
+            if (delta.content) {
+              parts.push(delta.content);
+              onDelta(delta.content);
+            }
+            for (const toolCall of delta.tool_calls || []) {
+              const index = toolCall.index || 0;
+              if (!natives[index]) {
+                natives[index] = { id: "", name: "", arguments: "" };
+              }
+              const slot = natives[index];
+              if (toolCall.id) slot.id = toolCall.id;
+              const fn = toolCall.function || {};
+              if (fn.name) slot.name += fn.name;
+              if (typeof fn.arguments === "string") slot.arguments += fn.arguments;
+              else if (fn.arguments) slot.arguments += JSON.stringify(fn.arguments);
+            }
+          };
+          response.on("data", (chunk) => {
+            raw += chunk;
+            buffer += chunk;
+            let newline;
+            while ((newline = buffer.indexOf("\n")) >= 0) {
+              handleLine(buffer.slice(0, newline));
+              buffer = buffer.slice(newline + 1);
+            }
+          });
+          response.on("end", () => {
+            const status = response.statusCode || 0;
+            if (status < 200 || status >= 300) {
+              reject(new AgentError(`HTTP ${status} from server:\n${raw}`));
+              return;
+            }
+            const message = { content: parts.join("") };
+            const keys = Object.keys(natives).sort((a, b) => a - b);
+            if (keys.length) {
+              message.tool_calls = keys.map((key) => ({
+                id: natives[key].id || `call_${key}`,
+                type: "function",
+                function: {
+                  name: natives[key].name,
+                  arguments: natives[key].arguments,
+                },
+              }));
+            }
+            resolve(message);
+          });
+          return;
+        }
+
         let body = "";
         response.setEncoding("utf8");
         response.on("data", (chunk) => {
@@ -489,16 +566,38 @@ function spokenAnswer(call) {
   return "";
 }
 
+function marker() {
+  return process.stdout.isTTY && !process.env.NO_COLOR
+    ? "\x1b[32m>>\x1b[0m "
+    : ">> ";
+}
+
 function finalLine(text) {
-  const marker =
-    process.stdout.isTTY && !process.env.NO_COLOR
-      ? "\x1b[32m>>\x1b[0m "
-      : ">> ";
-  return marker + text;
+  return marker() + text;
 }
 
 function preview(text, limit = 200) {
   return truncate(text, limit).replace(/\n/g, "\n    ");
+}
+
+const CREATE_VERB = /\b(create|make|write|build|generate|add|update|edit|modify|refine|fix|change|implement)\b/i;
+function taskHint(task) {
+  const parts = [];
+  if (CREATE_VERB.test(task)) {
+    parts.push(
+      "(Agent instruction: this task creates or changes files. Read an " +
+        "existing file before editing it, then use write_file with the complete " +
+        "content. Do not put the file contents in your chat reply.)"
+    );
+  }
+  if (!/\b(run|test|execute|launch|start|verify|demo)\b/i.test(task)) {
+    parts.push(
+      "(Agent instruction: do not run or test any script unless the request " +
+        "explicitly asks for it.)"
+    );
+  }
+  if (!parts.length) return "";
+  return "\n\n" + parts.join(" ");
 }
 
 async function main(argv) {
@@ -510,21 +609,65 @@ async function main(argv) {
 
   const messages = [
     { role: "system", content: SYSTEM_PROMPT },
-    { role: "user", content: task },
+    { role: "user", content: task + taskHint(task) },
   ];
 
   let nudged = false;
   const completedWrites = new Set();
+  const failedCalls = new Set();
+  const writeCounts = new Map();
+  const completedWritePaths = [];
+  let lastRunOutput = "";
+  const readPaths = new Set();
+  const explicitRun = /\b(run|test|execute|launch|start|verify|demo)\b/i.test(task);
+  let streamStarted = false;
+  let streamedText = "";
+  const printAnswer = (text) => {
+    if (streamStarted && streamedText.trim() === text.trim()) {
+      process.stdout.write("\n");
+    } else {
+      console.log(finalLine(text));
+    }
+    streamStarted = false;
+    streamedText = "";
+  };
   for (let step = 0; step < MAX_STEPS; step += 1) {
     let message;
+    const seen = [];
+    let progressShown = false;
     try {
-      message = await callModel(messages);
+      message = await callModel(messages, (piece) => {
+        seen.push(piece);
+        const text = seen.join("").trimStart();
+        const preview = text.length > 0 && !"{<[`".includes(text[0]);
+        if (!preview) {
+          if (process.stderr.isTTY) {
+            progressShown = true;
+            process.stderr.write(
+              `\rworking · generating ${seen.join("").length} chars`
+            );
+          }
+          return;
+        }
+        if (!streamStarted) {
+          streamStarted = true;
+          streamedText = "";
+          process.stdout.write(marker());
+        }
+        process.stdout.write(piece);
+        streamedText += piece;
+      });
     } catch (error) {
       if (error instanceof AgentError) {
         console.error(`ERROR: ${error.message}`);
         return 2;
       }
       throw error;
+    }
+
+    if (progressShown && process.stderr.isTTY) {
+      process.stderr.write("\r\x1b[K");
+      progressShown = false;
     }
 
     const content = message.content || "";
@@ -543,7 +686,7 @@ async function main(argv) {
     if (!calls.length) {
       const answer = cleanAnswer(content);
       if (answer) {
-        console.log(finalLine(answer));
+        printAnswer(answer);
         return 0;
       }
       if (!nudged && step + 1 < MAX_STEPS) {
@@ -566,7 +709,7 @@ async function main(argv) {
     if (!realCalls.length) {
       const answer = spoken.find(Boolean);
       if (answer) {
-        console.log(finalLine(answer));
+        printAnswer(answer);
         return 0;
       }
     }
@@ -581,15 +724,97 @@ async function main(argv) {
           ? JSON.stringify([call.arguments.path, call.arguments.content])
           : null;
       let result;
+      const callKey = JSON.stringify([call.name, call.arguments]);
+      if (call.name === "write_file") {
+        const target = call.arguments.path;
+        let exists = false;
+        try {
+          exists = fs.existsSync(target);
+        } catch {
+          exists = false;
+        }
+        if (exists && !readPaths.has(target)) {
+          const readResult = await runTool("read_file", { path: target });
+          if (!readResult.startsWith("ERROR")) {
+            readPaths.add(target);
+            result = `ERROR: read ${target} before modifying it. Its current content is:\n${readResult}\nNow modify it with write_file.`;
+          } else {
+            failedCalls.add(callKey);
+            result = `ERROR: could not read ${target} before modifying it.`;
+          }
+          console.log(`[${label}] -> ${result}`);
+          results.push(result);
+          continue;
+        }
+      }
+      if (call.name === "run_shell" && !explicitRun) {
+        const cmd = call.arguments.cmd || "";
+        if (
+          /\b(python3?|node|bash|sh|perl|ruby)\s+\S+\.(py|js|sh|pl|rb)\b/i.test(
+            cmd
+          ) || /\.\/\S+/i.test(cmd)
+        ) {
+          result =
+            "ERROR: the request did not explicitly ask to run or test a script; do not run it.";
+          failedCalls.add(callKey);
+          console.log(`[${label}] -> ${result}`);
+          results.push(result);
+          continue;
+        }
+      }
+      if (writeKey !== null) {
+        const count = (writeCounts.get(writeKey) || 0) + 1;
+        writeCounts.set(writeKey, count);
+        if (count > 1) {
+          result =
+            `ERROR: repeated write_file call for ${call.arguments.path}. Reply with a ` +
+            "one-sentence plain-text summary and no tool call.";
+          console.log(`[${label}] -> ${result}`);
+          results.push(result);
+          let summary = "Done.";
+          if (completedWritePaths.length) {
+            summary = "Done. Wrote: " + completedWritePaths.join(", ") + ".";
+          }
+          if (lastRunOutput) {
+            summary += " Last command output: " + lastRunOutput.slice(0, 160) + ".";
+          }
+          printAnswer(summary);
+          return 0;
+        }
+      }
       if (writeKey !== null && completedWrites.has(writeKey)) {
         result =
           `already wrote ${call.arguments.path} with this exact content; no change. ` +
           "The task is done — reply with a plain-text summary instead of repeating calls.";
+      } else if (failedCalls.has(callKey)) {
+        result =
+          "ERROR: this exact call already failed this task. Do not repeat it. " +
+          "If a needed file is missing, create it with write_file before running it.";
+        console.log("    -> " + preview(result));
+        results.push(result);
+        printAnswer("Task stopped: repeated failing command.");
+        return 0;
       } else {
         result = await runTool(call.name, call.arguments);
+        if (call.name === "read_file" && !result.startsWith("ERROR")) {
+          readPaths.add(call.arguments.path);
+        }
         if (writeKey !== null && !result.startsWith("ERROR")) {
           completedWrites.add(writeKey);
+          if (!completedWritePaths.includes(call.arguments.path)) {
+            completedWritePaths.push(call.arguments.path);
+          }
+          failedCalls.clear();
+        } else if (
+          result.startsWith("ERROR") ||
+          result.startsWith("user rejected")
+        ) {
+          failedCalls.add(callKey);
         }
+      }
+      if (call.name === "run_shell" && !result.startsWith("ERROR")) {
+        const lines = result.trim().split(/\n/);
+        lastRunOutput = lines.length ? lines[lines.length - 1] : "";
       }
       console.log("    -> " + preview(result));
       results.push(result);

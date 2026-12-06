@@ -15,7 +15,7 @@ import threading
 COMMANDS = {
     "/help": "show keys and commands",
     "/skills": "open the skills menu",
-    "/clear": "clear the scrollback",
+    "/clear": "drop queued prompts",
     "/quit": "exit vidocli",
 }
 
@@ -122,7 +122,12 @@ class Tui:
         self.queued = 0
         self.running = 0
         self.approval = None  # (cmd, threading.Event, {"ok": bool})
+        self.cancel_event = None
         self.status = ""
+        self.draft = ""
+        self.draft_visible = False
+        self.draft_chars = 0
+        self.turn_stats = ""
         self.alive = True
         self.use_color = False
         self.green_attr = curses.A_BOLD
@@ -132,6 +137,7 @@ class Tui:
         self.next_pair = 2  # pair 1 is reserved for the green response marker
 
         self.prompts = queue.Queue()
+        self.queue_preview = []
         self.events = queue.Queue()
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
@@ -165,6 +171,8 @@ class Tui:
         return 0
 
     def _shutdown(self):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
         if self.approval is not None:
             _, event, box = self.approval
             box["ok"] = False
@@ -245,20 +253,25 @@ class Tui:
     # ---------------------------------------------------------------- worker
     def _work(self):
         while True:
-            prompt = self.prompts.get()
-            if prompt is None:
+            item = self.prompts.get()
+            if item is None:
                 return
+            prompt, cancel = item
+            self.cancel_event = cancel
             self.events.put(("start",))
             try:
                 rc = self.run_task(
                     prompt,
                     lambda kind, *args: self.events.put((kind,) + args),
                     self._approve,
+                    stream=True,
+                    cancel=cancel,
                 )
             except Exception as exc:  # keep the UI alive on client bugs
                 self.events.put(("error", str(exc)))
                 rc = 2
             self.events.put(("done", rc))
+            self.cancel_event = None
 
     def _approve(self, cmd):
         if os.environ.get("VIDOCLI_AUTO_APPROVE", "").lower() in ("1", "true", "yes"):
@@ -280,16 +293,30 @@ class Tui:
             kind = event[0]
             if kind == "call":
                 _, step, name, arguments = event
+                self._clear_draft()
                 self.lines.append("[%s] %s(%s)" % (step, name, arguments))
+            elif kind == "delta":
+                self.draft += event[1]
+                self.draft_chars = len(self.draft)
+                if event[2]:
+                    self.draft_visible = True
+            elif kind == "turn":
+                _, step, usage, timings, elapsed = event
+                self.turn_stats = self._turn_stats(step, usage, timings, elapsed)
+                self.lines.append("    · " + self.turn_stats)
             elif kind == "result":
                 self._block("    -> ", event[1])
             elif kind == "final":
+                self._clear_draft()
                 if event[1]:
                     self._block(">> ", event[1])
             elif kind == "retry":
                 self.status = "model gave no answer — retrying"
             elif kind == "empty":
                 self._block("⚠️  ", "model returned no answer")
+            elif kind == "cancelled":
+                self._clear_draft()
+                self.lines.append("⚠️  cancelled")
             elif kind == "error":
                 self._block("ERROR: ", event[1])
             elif kind == "maxsteps":
@@ -302,13 +329,39 @@ class Tui:
                 self.lines.append(str(event[1]))
             elif kind == "start":
                 self.queued = max(0, self.queued - 1)
+                if self.queue_preview:
+                    self.queue_preview.pop(0)
                 self.running += 1
+                self._clear_draft()
+                self.turn_stats = ""
             elif kind == "done":
                 self.running = max(0, self.running - 1)
+                self._clear_draft()
             elif kind == "approve":
                 self.approval = (event[1], event[2], event[3])
             if len(self.lines) > 1000:
                 del self.lines[: len(self.lines) - 1000]
+
+    def _turn_stats(self, step, usage, timings, elapsed):
+        prompt_tokens = usage.get("prompt_tokens") or 0
+        generated = usage.get("completion_tokens") or 0
+        speed = timings.get("predicted_per_second")
+        if not speed and generated and elapsed:
+            speed = generated / elapsed
+        parts = ["turn %d" % step]
+        if prompt_tokens:
+            parts.append("%dp" % prompt_tokens)
+        if generated:
+            parts.append("%dg" % generated)
+        if speed:
+            parts.append("%.1ft/s" % speed)
+        parts.append("%.1fs" % elapsed)
+        return " · ".join(parts)
+
+    def _clear_draft(self):
+        self.draft = ""
+        self.draft_visible = False
+        self.draft_chars = 0
 
     def _block(self, prefix, text):
         lines = str(text).splitlines() or [""]
@@ -332,16 +385,34 @@ class Tui:
             scr.refresh()
             return
 
+        state = "working" if self.running else "idle"
+        if self.running and self.draft_chars and not self.draft_visible:
+            state += " · gen %d chars" % self.draft_chars
         status = " vidocli  %s  |  %s  |  %s" % (
             self.workspace,
+            state,
             self.model_name,
-            "working" if self.running else "idle",
         )
         if self.queued:
             status += "  |  queued %d" % self.queued
         if self.skill:
             status += "  |  skill %s" % self.skill["name"]
-        self._put(0, 0, status.ljust(width - 1)[: width - 1], curses.A_REVERSE)
+        if self.turn_stats and len(self.turn_stats) + 12 < width:
+            left_width = width - 2 - len(self.turn_stats)
+            self._put(
+                0,
+                0,
+                status[:left_width].ljust(left_width),
+                curses.A_REVERSE,
+            )
+            self._put(
+                0,
+                left_width + 1,
+                self.turn_stats,
+                curses.A_REVERSE,
+            )
+        else:
+            self._put(0, 0, status.ljust(width - 1)[: width - 1], curses.A_REVERSE)
 
         banner = self._banner_lines(width)
         banner_width = max(len(line) for line in banner)
@@ -365,8 +436,15 @@ class Tui:
         wrapped = []
         for line in self.lines:
             wrapped.extend(wrap(line, width - 2))
-        for offset, line in enumerate(wrapped[-area:] if area > 0 else []):
-            if line.startswith(">> "):
+        display = list(wrapped)
+        if self.draft_visible and self.draft:
+            display.extend(wrap(self.draft.rstrip(), width - 2))
+        visible = display[-area:] if area > 0 else []
+        base = len(display) - len(visible)
+        for offset, line in enumerate(visible):
+            if base + offset >= len(wrapped):
+                self._put(row + offset, 1, line, curses.A_DIM)
+            elif line.startswith(">> "):
                 self._put(row + offset, 1, ">>", self.green_attr)
                 self._put(row + offset, 4, line[3:])
             else:
@@ -402,12 +480,26 @@ class Tui:
         except curses.error:
             pass
 
+    def _queued_hint(self):
+        parts = []
+        for index, label in enumerate(self.queue_preview[:3]):
+            clean = " ".join(label.split())
+            if len(clean) > 32:
+                clean = clean[:31] + "…"
+            parts.append("%d.%s" % (index + 1, clean))
+        text = "queued %d: %s" % (len(self.queue_preview), " · ".join(parts))
+        if len(self.queue_preview) > 3:
+            text += " · +%d more" % (len(self.queue_preview) - 3)
+        return text
+
     def _draw_hint(self, height, width):
         if self.approval is not None:
             text = "RUN: %s   [y]es / [n]o" % self.approval[0]
             self._put(height - 1, 1, text[: width - 2], curses.A_BOLD)
         elif self.menu:
             self._put(height - 1, 1, MENU_HINT[: width - 2], curses.A_DIM)
+        elif self.queue_preview:
+            self._put(height - 1, 1, self._queued_hint()[: width - 2], curses.A_DIM)
         else:
             text = self.status or INPUT_HINT
             self._put(height - 1, 1, text[: width - 2], curses.A_DIM)
@@ -488,6 +580,13 @@ class Tui:
                 self._close_menu()
             elif self.approval is not None:
                 pass
+            elif self.running:
+                if self.cancel_event is not None:
+                    self.cancel_event.set()
+                dropped = self._drop_queued()
+                self.status = "cancelling…"
+                if dropped:
+                    self.status += " · dropped %d queued" % dropped
         elif ch in ("\x03", "\x04"):
             if ch == "\x04" and self.input:
                 return
@@ -496,6 +595,23 @@ class Tui:
             self._backspace()
         elif ch.isprintable():
             self._insert(ch)
+
+    def _drop_queued(self):
+        dropped = 0
+        while True:
+            try:
+                item = self.prompts.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                self.prompts.put(None)
+                break
+            dropped += 1
+            self.lines.append("⚠️  dropped queued: " + item[0].splitlines()[0])
+        if dropped:
+            del self.queue_preview[max(0, len(self.queue_preview) - dropped):]
+        self.queued = max(0, self.queued - dropped)
+        return dropped
 
     def _insert(self, ch):
         if not self.menu and ch == "/" and not self.input:
@@ -577,8 +693,11 @@ class Tui:
         if name == "/quit":
             self.alive = False
         elif name == "/clear":
-            self.lines = []
-            self.status = "scrollback cleared"
+            dropped = self._drop_queued()
+            if dropped:
+                self.status = "dropped %d queued prompt(s)" % dropped
+            else:
+                self.status = "no queued prompts"
         elif name == "/skills":
             self.menu = True
             self.menu_filter = ""
@@ -588,7 +707,7 @@ class Tui:
             self.cursor = 1
         elif name == "/help":
             self._block("", "Enter send · / opens skills · ↑↓ history · ←→ edit")
-            self._block("", "Ctrl-C quit · /clear · /skills · /help · /quit")
+            self._block("", "Ctrl-C quit · /clear queue · /skills · /help · /quit")
         else:
             self.status = "unknown command: %s" % name
 
@@ -607,7 +726,8 @@ class Tui:
         self.history.append(text)
         self.hist_pos = None
         self.queued += 1
-        self.prompts.put(prompt)
+        self.queue_preview.append(label)
+        self.prompts.put((prompt, threading.Event()))
         self.input = ""
         self.cursor = 0
         self.view_start = 0

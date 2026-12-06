@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -50,8 +51,17 @@ Rules:
   task and is shown to the human as your reply.
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
-· If the request requires running something, use run_shell. Never call
-  run_shell for greetings, small talk, echo, or a test message.
+· Before modifying an existing file, read it first with read_file.
+· When the human asks to create, make, write, build, generate, fix, refine,
+  update, or change a file or script, call write_file with the complete file
+  content. Never paste the file contents into the chat as your answer.
+· Do not run or test a script unless the human explicitly asks to run, test,
+  or execute it. Creating a file does not imply running it.
+· If the task says to run, test, or execute a file, create it with write_file
+  first. Never run a file that does not exist yet.
+· Use run_shell for running or testing after files exist, inspecting output, or
+  commands that do not create files. Never use it for greetings, small talk,
+  echo, or a test message.
 · If the request is answerable in plain text, reply with just that text and no
   tool block — that ends the task. Keep replies short and conversational.
 · If you need to chain actions ("create X then run it"), do them across multiple
@@ -158,6 +168,10 @@ TOOLS = [
 
 class AgentError(RuntimeError):
     """A hard failure: the agent cannot continue and exits with code 2."""
+
+
+class Cancelled(RuntimeError):
+    """The human aborted the task (Esc in the TUI)."""
 
 
 # ---------------------------------------------------------------------------
@@ -437,8 +451,77 @@ def run_tool(name, arguments, approve=None):
 # ---------------------------------------------------------------------------
 # SERVER
 # ---------------------------------------------------------------------------
-def call_model(messages):
-    """POST one chat-completion request; return the first message dict."""
+def _read_stream(response, on_delta, cancel=None):
+    """Read an SSE chat-completion stream into one assistant message."""
+    parts = []
+    natives = {}
+    usage = None
+    timings = None
+    for raw in response:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            event = json.loads(data)
+        except ValueError:
+            continue
+        if event.get("usage"):
+            usage = event["usage"]
+        if event.get("timings"):
+            timings = event["timings"]
+        choices = event.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        piece = delta.get("content")
+        if piece:
+            parts.append(piece)
+            on_delta(piece)
+        for tool_call in delta.get("tool_calls") or []:
+            index = tool_call.get("index", 0)
+            slot = natives.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if tool_call.get("id"):
+                slot["id"] = tool_call["id"]
+            function = tool_call.get("function") or {}
+            if function.get("name"):
+                slot["name"] += function["name"]
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                slot["arguments"] += arguments
+            elif arguments:
+                slot["arguments"] += json.dumps(arguments)
+
+    message = {
+        "content": "".join(parts),
+        "_usage": usage or {},
+        "_timings": timings or {},
+    }
+    if natives:
+        message["tool_calls"] = [
+            {
+                "id": slot["id"] or "call_%d" % index,
+                "type": "function",
+                "function": {
+                    "name": slot["name"],
+                    "arguments": slot["arguments"],
+                },
+            }
+            for index, slot in sorted(natives.items())
+        ]
+    return message
+
+
+def call_model(messages, on_delta=None, cancel=None):
+    """POST one chat-completion request; return the first message dict.
+
+    With `on_delta`, the response is streamed and each content chunk is passed
+    to the callback as it arrives. `cancel` is an optional threading.Event.
+    """
     payload = {
         "model": MODEL_ID,
         "messages": messages,
@@ -447,8 +530,10 @@ def call_model(messages):
         # Default temperature (0.8) makes the 1.5B model invent writes on
         # read-only tasks; a low value keeps tool choice closer to the request.
         "temperature": 0.2,
-        "stream": False,
+        "stream": on_delta is not None,
     }
+    if on_delta is not None:
+        payload["stream_options"] = {"include_usage": True}
     request = urllib.request.Request(
         SERVER_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -457,6 +542,8 @@ def call_model(messages):
     )
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            if on_delta is not None:
+                return _read_stream(response, on_delta, cancel)
             body = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")
@@ -469,9 +556,12 @@ def call_model(messages):
     except ValueError:
         raise AgentError("server returned non-JSON:\n%s" % body)
     try:
-        return data["choices"][0]["message"]
+        message = data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
         raise AgentError("unexpected server response:\n%s" % body)
+    message["_usage"] = data.get("usage") or {}
+    message["_timings"] = data.get("timings") or {}
+    return message
 
 
 # ---------------------------------------------------------------------------
@@ -481,24 +571,83 @@ def preview(text, limit=200):
     return _truncate(text, limit).replace("\n", "\n    ")
 
 
-def run_task(task, emit, approve=None):
+_CREATE_VERB = re.compile(
+    r"\b(create|make|write|build|generate|add|update|edit|modify|refine|fix|change|implement)\b",
+    re.IGNORECASE,
+)
+
+
+def task_hint(task):
+    """Steer file-changing requests without making the human name a tool."""
+    parts = []
+    if _CREATE_VERB.search(task):
+        parts.append(
+            "(Agent instruction: this task creates or changes files. Read an "
+            "existing file before editing it, then use write_file with the "
+            "complete content. Do not put the file contents in your chat reply.)"
+        )
+    if not re.search(r"\b(run|test|execute|launch|start|verify|demo)\b", task, re.I):
+        parts.append(
+            "(Agent instruction: do not run or test any script unless the "
+            "request explicitly asks for it.)"
+        )
+    if not parts:
+        return ""
+    return "\n\n" + " ".join(parts)
+
+
+def run_task(task, emit, approve=None, stream=False, cancel=None):
     """Run one task to completion, reporting through emit(kind, *args).
 
-    Events: debug, call, result, final, error, maxsteps.
+    Events: debug, call, result, final, error, maxsteps, delta, cancelled.
     """
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": task},
+        {"role": "user", "content": task + task_hint(task)},
     ]
 
     nudged = False
     completed_writes = set()
+    failed_calls = set()
+    write_counts = {}
+    completed_write_paths = []
+    last_run_output = ""
+    read_paths = set()
+    explicit_run = bool(re.search(r"\b(run|test|execute|launch|start|verify|demo)\b", task, re.I))
     for step in range(MAX_STEPS):
+        if cancel is not None and cancel.is_set():
+            emit("cancelled")
+            return 130
+        turn_started = time.monotonic()
         try:
-            message = call_model(messages)
+            if stream:
+                seen = []
+
+                def on_delta(piece, seen=seen):
+                    seen.append(piece)
+                    text = "".join(seen).lstrip()
+                    preview = bool(text) and text[0] not in "{<[`"
+                    emit("delta", piece, preview)
+
+                message = call_model(messages, on_delta, cancel)
+            else:
+                message = call_model(messages, cancel=cancel)
+        except Cancelled:
+            emit("cancelled")
+            return 130
         except AgentError as exc:
             emit("error", str(exc))
             return 2
+
+        usage = message.get("_usage") or {}
+        timings = message.get("_timings") or {}
+        emit(
+            "turn",
+            step + 1,
+            usage,
+            timings,
+            time.monotonic() - turn_started,
+        )
 
         content = message.get("content") or ""
         if AGENT_DEBUG:
@@ -542,8 +691,15 @@ def run_task(task, emit, approve=None):
                 emit("final", answer)
                 return 0
 
+        if cancel is not None and cancel.is_set():
+            emit("cancelled")
+            return 130
+
         results = []
         for index, call in enumerate(real_calls):
+            if cancel is not None and cancel.is_set():
+                emit("cancelled")
+                return 130
             label = str(step + 1)
             if len(real_calls) > 1:
                 label = "%s.%d" % (label, index + 1)
@@ -552,16 +708,83 @@ def run_task(task, emit, approve=None):
             if call["name"] == "write_file":
                 args = call["arguments"]
                 write_key = (args.get("path"), args.get("content"))
+            call_key = (call["name"], json.dumps(call["arguments"], sort_keys=True))
+            if call["name"] == "write_file":
+                path = call["arguments"].get("path")
+                if path and os.path.exists(path) and path not in read_paths:
+                    read_result = run_tool("read_file", {"path": path}, approve)
+                    if not read_result.startswith("ERROR"):
+                        read_paths.add(path)
+                        result = (
+                            "ERROR: read %s before modifying it. Its current "
+                            "content is:\n%s\nNow modify it with write_file."
+                            % (path, read_result)
+                        )
+                    else:
+                        failed_calls.add(call_key)
+                        result = "ERROR: could not read %s before modifying it." % path
+                    emit("result", result)
+                    results.append(result)
+                    continue
+            if call["name"] == "run_shell" and not explicit_run:
+                cmd = call["arguments"].get("cmd", "")
+                if re.search(
+                    r"(?i)\b(python3?|node|bash|sh|perl|ruby)\s+\S+\.(py|js|sh|pl|rb)\b",
+                    cmd,
+                ) or re.search(r"(?i)\./\S+", cmd):
+                    result = (
+                        "ERROR: the request did not explicitly ask to run or test "
+                        "a script; do not run it."
+                    )
+                    failed_calls.add(call_key)
+                    emit("result", result)
+                    results.append(result)
+                    continue
+            if write_key is not None:
+                write_counts[write_key] = write_counts.get(write_key, 0) + 1
+                if write_counts[write_key] > 1:
+                    result = (
+                        "ERROR: repeated write_file call for %s. Reply with a "
+                        "one-sentence plain-text summary and no tool call."
+                        % call["arguments"].get("path")
+                    )
+                    emit("result", result)
+                    summary = "Done."
+                    if completed_write_paths:
+                        summary = "Done. Wrote: " + ", ".join(completed_write_paths) + "."
+                    if last_run_output:
+                        summary += " Last command output: " + last_run_output[:160] + "."
+                    emit("final", summary)
+                    return 0
             if write_key is not None and write_key in completed_writes:
                 result = (
                     "already wrote %s with this exact content; no change. "
                     "The task is done — reply with a plain-text summary instead "
                     "of repeating calls." % call["arguments"].get("path")
                 )
+            elif call_key in failed_calls:
+                result = (
+                    "ERROR: this exact call already failed this task. Do not "
+                    "repeat it. If a needed file is missing, create it with "
+                    "write_file before running it."
+                )
+                emit("result", result)
+                emit("final", "Task stopped: repeated failing command.")
+                return 0
             else:
                 result = run_tool(call["name"], call["arguments"], approve)
+                if call["name"] == "read_file" and not result.startswith("ERROR"):
+                    read_paths.add(call["arguments"].get("path"))
                 if write_key is not None and not result.startswith("ERROR"):
                     completed_writes.add(write_key)
+                    path = call["arguments"].get("path")
+                    if path and path not in completed_write_paths:
+                        completed_write_paths.append(path)
+                    failed_calls.clear()
+                elif result.startswith("ERROR") or result.startswith("user rejected"):
+                    failed_calls.add(call_key)
+                if call["name"] == "run_shell" and not result.startswith("ERROR"):
+                    last_run_output = result.strip().splitlines()[-1] if result.strip() else ""
             emit("result", result)
             results.append(result)
 
@@ -591,25 +814,66 @@ def run_task(task, emit, approve=None):
     return 0
 
 
-def _final_line(text):
-    marker = ">> "
+def _marker():
     if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
-        marker = "\033[32m>>\033[0m "
-    return marker + text
+        return "\033[32m>>\033[0m "
+    return ">> "
+
+
+def _final_line(text):
+    return _marker() + text
+
+
+_CLI_STREAM = {"started": False, "text": "", "raw": ""}
+
+
+def _clear_progress():
+    if sys.stderr.isatty() and _CLI_STREAM["raw"] and not _CLI_STREAM["started"]:
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+    _CLI_STREAM["raw"] = ""
 
 
 def cli_emit(kind, *args):
     """Print one-shot CLI output in the familiar format."""
+    if kind == "delta":
+        piece, show = args
+        _CLI_STREAM["raw"] += piece
+        if not show:
+            if sys.stderr.isatty():
+                print(
+                    "\rworking · generating %d chars" % len(_CLI_STREAM["raw"]),
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return
+        _clear_progress()
+        if not _CLI_STREAM["started"]:
+            _CLI_STREAM["started"] = True
+            print(_marker(), end="", flush=True)
+        print(piece, end="", flush=True)
+        _CLI_STREAM["text"] += piece
+        return
     if kind == "debug":
         print("--- raw model output ---")
         print(args[0])
         print("--- end raw output ---")
     elif kind == "call":
+        _clear_progress()
         print("[%s] %s(%s)" % args)
     elif kind == "result":
         print("    -> " + preview(args[0]))
     elif kind == "final":
-        print(_final_line(args[0]))
+        _clear_progress()
+        if (
+            _CLI_STREAM["started"]
+            and _CLI_STREAM["text"].strip() == args[0].strip()
+        ):
+            print()
+        else:
+            print(_final_line(args[0]))
+        _CLI_STREAM["started"] = False
+        _CLI_STREAM["text"] = ""
     elif kind == "empty":
         print("⚠️  model returned no answer", file=sys.stderr)
     elif kind == "retry":
@@ -626,7 +890,7 @@ def main(argv):
         print('usage: vidocli "<natural language task>"', file=sys.stderr)
         print("       vidocli                     # interactive TUI", file=sys.stderr)
         return 1
-    return run_task(task, cli_emit)
+    return run_task(task, cli_emit, stream=True)
 
 
 if __name__ == "__main__":

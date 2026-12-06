@@ -1,5 +1,17 @@
 # vidocli
 
+```text
+██     ██        ██        ██
+██     ██        ██
+ ██   ██   █████ ██        ██
+  ██ ██   ██     ██        ██
+   ███     █████ ██████    ████
+```
+
+![Python 3](https://img.shields.io/badge/python-3-blue) ![Node 18+](https://img.shields.io/badge/node-18%2B-green) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-lightgrey)
+
+> natural-language terminal agent for llama.cpp
+
 `vidocli` is a natural-language terminal agent for a local llama.cpp server. You
 give it a plain-English sentence ("clean up any .pyc files in this folder",
 "what's in this folder", "make a script that prints the date and run it"); it
@@ -89,6 +101,13 @@ vidocli
 
 The top pane is scrollback, the `›` line is the input, and the status line
 shows the workspace, model, idle/working state, queue depth and active skill.
+Plain-text replies stream into the pane as they generate. While a tool call is
+generating, the raw JSON stays hidden and the status line shows
+`working · gen N chars` so long generations still show progress. After each
+model turn a stats line is added to the scrollback and the latest is repeated
+in the right side of the status line, e.g. `turn 3 · 847p · 18g · 5.9t/s · 2.8s`
+(`p` = prompt tokens, `g` = generated tokens). Esc cancels the running task and
+drops queued prompts.
 
 | Key | Action |
 | --- | --- |
@@ -98,12 +117,15 @@ shows the workspace, model, idle/working state, queue depth and active skill.
 | ← / → | move the cursor in the input |
 | Home / End | jump to start / end |
 | Backspace / Del | edit |
-| Esc | close the menu / clear the input |
+| Esc | close the menu, or cancel the running task and drop queued prompts |
 | Ctrl-C | quit |
 
 **Prompt queue.** Prompts are queued. Press Enter on another prompt while the
 agent is working and it runs next; the status line shows `queued N` and
-`working`, and the worker keeps going until the queue is empty.
+`working`, and the worker keeps going until the queue is empty. While prompts
+wait, the hint line shows a compact numbered list (first three, then `+N more`).
+Esc cancels the in-flight task and drops everything still waiting in the queue.
+`/clear` drops only the waiting prompts and leaves the active task running.
 
 **Skills.** Every `skills/*.md` file appears in the `/` menu, navigated with
 ↑/↓ and applied with Enter. The skill's body is attached to the next prompt
@@ -262,7 +284,7 @@ going through `_resolve` / `resolvePath` (the realpath check).
   one-shot, and piped stdin falls back to the usage error.
 - If a task stalls, rerun with `AGENT_DEBUG=1` to see the raw model output and
   extend the parser or tighten the system prompt.
-- No streaming, no parallel tool calls, no conversation persistence across
+- No parallel tool calls, no conversation persistence across
   runs, no retry logic — all intentional.
 
 ## Swapping models
