@@ -23,11 +23,12 @@ MENU_HINT = "↑↓ choose · Enter apply · Esc cancel"
 INPUT_HINT = "Enter send · / skills · ↑↓ history · ←→ edit · Ctrl-C quit"
 
 BANNER = [
-    "██     ██        ██        ██",
-    "██     ██        ██",
-    " ██   ██   █████ ██        ██",
-    "  ██ ██   ██     ██        ██",
-    "   ███     █████ ██████    ████",
+    "██╗   ██╗  ██████╗██╗     ██╗",
+    "██║   ██║ ██╔════╝██║     ██║",
+    "██║   ██║ ██║     ██║     ██║",
+    "╚██╗ ██╔╝ ██║     ██║     ██║",
+    " ╚████╔╝  ╚██████╗███████╗██║",
+    "  ╚═══╝    ╚═════╝╚══════╝╚═╝",
 ]
 
 # Blue (top) to orange (bottom), one color per banner row.
@@ -238,7 +239,7 @@ class Tui:
         return attr
 
     def _banner_lines(self, width):
-        return BANNER if width >= 34 else ["vidocli"]
+        return BANNER if width >= 30 else ["vidocli"]
 
     def _welcome(self):
         self.lines = [

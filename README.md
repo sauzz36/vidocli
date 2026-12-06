@@ -1,11 +1,12 @@
 # vidocli
 
 ```text
-██     ██        ██        ██
-██     ██        ██
- ██   ██   █████ ██        ██
-  ██ ██   ██     ██        ██
-   ███     █████ ██████    ████
+██╗   ██╗  ██████╗██╗     ██╗
+██║   ██║ ██╔════╝██║     ██║
+██║   ██║ ██║     ██║     ██║
+╚██╗ ██╔╝ ██║     ██║     ██║
+ ╚████╔╝  ╚██████╗███████╗██║
+  ╚═══╝    ╚═════╝╚══════╝╚═╝
 ```
 
 ![Python 3](https://img.shields.io/badge/python-3-blue) ![Node 18+](https://img.shields.io/badge/node-18%2B-green) ![Dependencies: none](https://img.shields.io/badge/dependencies-none-lightgrey)
