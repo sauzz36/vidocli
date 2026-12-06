@@ -1,0 +1,5 @@
+#!/bin/sh
+# vidocli — launcher for the Python agent (work from any directory).
+self=$(readlink -f -- "$0")
+here=$(dirname -- "$self")
+exec python3 "$here/vidocli.py" "$@"
