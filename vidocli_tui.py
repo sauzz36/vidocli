@@ -22,6 +22,19 @@ COMMANDS = {
 MENU_HINT = "↑↓ choose · Enter apply · Esc cancel"
 INPUT_HINT = "Enter send · / skills · ↑↓ history · ←→ edit · Ctrl-C quit"
 
+BANNER = [
+    "██     ██        ██        ██",
+    "██     ██        ██",
+    " ██   ██   █████ ██        ██",
+    "  ██ ██   ██     ██        ██",
+    "   ███     █████ ██████    ████",
+]
+
+# Blue (top) to orange (bottom), one color per banner row.
+GRADIENT_START = (40, 110, 255)
+GRADIENT_END = (255, 130, 10)
+TAGLINE = "natural-language terminal agent for llama.cpp"
+
 
 def load_skills(directory):
     """Read SKILLS_DIR/*.md into [{"name", "desc", "body"}, ...]."""
@@ -49,6 +62,19 @@ def load_skills(directory):
             {"name": name[:-3], "desc": desc[:70], "body": body.strip()}
         )
     return skills
+
+
+def xterm_color(red, green, blue):
+    """Map an RGB triplet to the nearest xterm-256 color cube index."""
+
+    def level(value):
+        if value < 48:
+            return 0
+        if value < 115:
+            return 1
+        return min(5, (value - 35) // 40)
+
+    return 16 + 36 * level(red) + 6 * level(green) + level(blue)
 
 
 def wrap(text, width):
@@ -98,6 +124,11 @@ class Tui:
         self.approval = None  # (cmd, threading.Event, {"ok": bool})
         self.status = ""
         self.alive = True
+        self.use_color = False
+        self.gradient_steps = 2
+        self.background = -1
+        self.pair_cache = {}
+        self.next_pair = 1
 
         self.prompts = queue.Queue()
         self.events = queue.Queue()
@@ -108,6 +139,7 @@ class Tui:
     def run(self):
         curses.cbreak()
         curses.noecho()
+        self._init_colors()
         self.scr.keypad(True)
         try:
             curses.curs_set(1)
@@ -139,9 +171,63 @@ class Tui:
             self.approval = None
         self.prompts.put(None)
 
+    def _init_colors(self):
+        if not curses.has_colors():
+            return
+        try:
+            curses.start_color()
+        except curses.error:
+            return
+        try:
+            curses.use_default_colors()
+            self.background = -1
+        except curses.error:
+            self.background = 0
+        self.use_color = True
+        # One pair per gradient step; keep well inside COLOR_PAIRS.
+        self.gradient_steps = max(2, min(240, curses.COLOR_PAIRS - 2))
+
+    def _cell_attr(self, fraction):
+        """Return a cached color pair for one cell's gradient position."""
+        if not self.use_color:
+            return curses.A_BOLD
+        fraction = max(0.0, min(1.0, fraction))
+        step = int(round(fraction * (self.gradient_steps - 1)))
+        cached = self.pair_cache.get(step)
+        if cached is not None:
+            return cached
+        if self.next_pair >= curses.COLOR_PAIRS or self.next_pair >= 256:
+            return curses.A_BOLD
+        position = step / max(1, self.gradient_steps - 1)
+        red, green, blue = (
+            int(GRADIENT_START[channel]
+                + (GRADIENT_END[channel] - GRADIENT_START[channel]) * position)
+            for channel in range(3)
+        )
+        if curses.COLORS >= 256:
+            color = xterm_color(red, green, blue)
+        else:
+            palette = [
+                curses.COLOR_BLUE,
+                curses.COLOR_CYAN,
+                curses.COLOR_YELLOW,
+                curses.COLOR_RED,
+            ]
+            color = palette[min(len(palette) - 1, int(position * len(palette)))]
+        try:
+            curses.init_pair(self.next_pair, color, self.background)
+        except curses.error:
+            return curses.A_BOLD
+        attr = curses.color_pair(self.next_pair) | curses.A_BOLD
+        self.pair_cache[step] = attr
+        self.next_pair += 1
+        return attr
+
+    def _banner_lines(self, width):
+        return BANNER if width >= 34 else ["vidocli"]
+
     def _welcome(self):
         self.lines = [
-            "vidocli — natural-language terminal agent",
             "workspace: " + self.workspace,
             "read-only context: " + self.tools_dir,
             "skills: " + self.skills_dir,
@@ -189,7 +275,12 @@ class Tui:
             elif kind == "result":
                 self._block("    -> ", event[1])
             elif kind == "final":
-                self._block("✅ ", event[1] or "(no answer)")
+                if event[1]:
+                    self._block("✅ ", event[1])
+            elif kind == "retry":
+                self.status = "model gave no answer — retrying"
+            elif kind == "empty":
+                self._block("⚠️  ", "model returned no answer")
             elif kind == "error":
                 self._block("ERROR: ", event[1])
             elif kind == "maxsteps":
@@ -241,37 +332,58 @@ class Tui:
             status += "  |  skill %s" % self.skill["name"]
         self._put(0, 0, status.ljust(width - 1)[: width - 1], curses.A_REVERSE)
 
-        area = height - 3
+        banner = self._banner_lines(width)
+        banner_width = max(len(line) for line in banner)
+        left = max(0, (width - banner_width) // 2)
+        row = 1
+        for index, line in enumerate(banner):
+            for column, char in enumerate(line):
+                if char == " ":
+                    continue
+                fraction = 0.7 * (column / max(1, banner_width - 1)) + 0.3 * (
+                    index / max(1, len(banner) - 1)
+                )
+                self._put(row, left + column, char, self._cell_attr(fraction))
+            row += 1
+        if width >= len(TAGLINE) + 2:
+            self._put(row, (width - len(TAGLINE)) // 2, TAGLINE, curses.A_DIM)
+            row += 1
+        row += 1
+
+        area = height - 2 - row
         wrapped = []
         for line in self.lines:
             wrapped.extend(wrap(line, width - 2))
-        for row, line in enumerate(wrapped[-area:] if area > 0 else []):
-            self._put(1 + row, 1, line)
+        for offset, line in enumerate(wrapped[-area:] if area > 0 else []):
+            self._put(row + offset, 1, line)
 
         self._draw_input(height, width)
         self._draw_hint(height, width)
         if self.menu:
             self._draw_menu(height, width)
+        self._place_cursor(height, width)
 
         scr.refresh()
 
     def _draw_input(self, height, width):
-        avail = max(1, width - 3)
+        # Leave one spare cell so the cursor can sit after the last character.
+        avail = max(1, width - 4)
         if self.cursor < self.view_start:
             self.view_start = self.cursor
-        if self.cursor - self.view_start >= avail:
-            self.view_start = self.cursor - avail + 1
-        max_start = max(0, len(self.input) - avail + 1)
+        if self.cursor - self.view_start > avail:
+            self.view_start = self.cursor - avail
+        max_start = max(0, len(self.input) - avail)
         self.view_start = min(self.view_start, max_start)
 
         self._put(height - 2, 0, "› ", curses.A_BOLD)
         shown = self.input[self.view_start : self.view_start + avail]
         self._put(height - 2, 2, shown)
+
+    def _place_cursor(self, height, width):
+        """Put the cursor at the insertion point after all drawing."""
+        column = 2 + self.cursor - self.view_start
         try:
-            self.scr.move(
-                height - 2,
-                min(width - 2, 2 + self.cursor - self.view_start),
-            )
+            self.scr.move(height - 2, max(0, min(width - 1, column)))
         except curses.error:
             pass
 

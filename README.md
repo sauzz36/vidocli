@@ -246,6 +246,9 @@ going through `_resolve` / `resolvePath` (the realpath check).
 - `MAX_STEPS = 6` caps runaway loops; when hit, the agent prints
   `⚠️  hit max steps without finishing` and exits `0`.
 - At ~7 t/s generation, a three-step task takes roughly 30–60s.
+- Placeholder replies such as `NO tool call` (and empty replies) are not echoed.
+  The agent retries once with a nudge, then reports `model returned no answer`
+  if the model still has nothing to say.
 - The TUI is Python-only and needs a real terminal; `vidocli.mjs` remains
   one-shot, and piped stdin falls back to the usage error.
 - If a task stalls, rerun with `AGENT_DEBUG=1` to see the raw model output and

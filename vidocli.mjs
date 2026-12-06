@@ -38,15 +38,15 @@ Rules:
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
 · If the request requires running something, use run_shell.
-· If the request is already answerable in plain text, respond with plain text
-  and NO tool call — that ends the task.
+· If the request is answerable in plain text, reply with just that text and no
+  tool block — that ends the task.
 · If you need to chain actions ("create X then run it"), do them across multiple
   turns: one tool call per turn, review the result, decide the next step.
 · Never invent file contents. If unsure, read the file first.
 · Never assume success. If a tool returns ERROR, adapt — don't retry the same
   failing command.
-· When the human's task is complete, reply with a one-sentence summary in plain
-  text and no tool call.`;
+· When the task is complete, reply with a one-sentence summary in plain text,
+  without a tool block.`;
 
 // ---------------------------------------------------------------------------
 // TOOLS — add an entry here and a branch in runTool to add a tool
@@ -402,6 +402,16 @@ function callModel(messages) {
 // ---------------------------------------------------------------------------
 // LOOP
 // ---------------------------------------------------------------------------
+const NO_ANSWER =
+  /^\(?(?:no|none|nothing)[\s_-]*(?:tool[\s_-]*calls?|tools)\)?[.!]?$/i;
+
+export function cleanAnswer(content) {
+  let text = String(content || "").trim();
+  text = text.replace(/^[✅✔☑\ufe0f\s]+/, "");
+  if (!text || NO_ANSWER.test(text)) return "";
+  return text;
+}
+
 function preview(text, limit = 200) {
   return truncate(text, limit).replace(/\n/g, "\n    ");
 }
@@ -418,6 +428,7 @@ async function main(argv) {
     { role: "user", content: task },
   ];
 
+  let nudged = false;
   for (let step = 0; step < MAX_STEPS; step += 1) {
     let message;
     try {
@@ -441,7 +452,23 @@ async function main(argv) {
       parseToolCall(content) || callFromNativeToolCalls(message);
 
     if (!call) {
-      console.log("✅ " + content.trim());
+      const answer = cleanAnswer(content);
+      if (answer) {
+        console.log("✅ " + answer);
+        return 0;
+      }
+      if (!nudged && step + 1 < MAX_STEPS) {
+        nudged = true;
+        console.error("⚠️  model returned no answer — retrying");
+        messages.push({ role: "assistant", content: content || "(no reply)" });
+        messages.push({
+          role: "user",
+          content:
+            "Your reply contained no tool call and no answer. Answer the task in plain text, or call a tool.",
+        });
+        continue;
+      }
+      console.error("⚠️  model returned no answer");
       return 0;
     }
 

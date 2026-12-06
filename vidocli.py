@@ -45,8 +45,8 @@ Rules:
 · Read the human's request carefully. If it involves files, use list_dir or
   read_file first to understand the state before writing.
 · If the request requires running something, use run_shell.
-· If the request is already answerable in plain text, respond with plain text
-  and NO tool call — that ends the task.
+· If the request is answerable in plain text, reply with just that text and no
+  tool block — that ends the task.
 · If you need to chain actions ("create X then run it"), do them across multiple
   turns: one tool call per turn, review the result, decide the next step.
 · Never invent file contents. If unsure, read the file first.
@@ -54,8 +54,8 @@ Rules:
   failing command.
 · For context about the human's other tools and applications, read files under
   ~/tools with an absolute path. That tree is read-only: never write there.
-· When the human's task is complete, reply with a one-sentence summary in plain
-  text and no tool call."""
+· When the task is complete, reply with a one-sentence summary in plain text,
+  without a tool block."""
 
 # ---------------------------------------------------------------------------
 # TOOLS — add an entry here and a branch in run_tool to add a tool
@@ -209,6 +209,21 @@ def _decode(blob):
         return normalize_call(json.loads(blob))
     except (ValueError, TypeError):
         return None
+
+
+_NO_ANSWER = re.compile(
+    r"^\(?(?:no|none|nothing)[\s_-]*(?:tool[\s_-]*calls?|tools)\)?[.!]?$",
+    re.IGNORECASE,
+)
+
+
+def clean_answer(content):
+    """Drop decoration and placeholder replies such as 'NO tool call'."""
+    text = (content or "").strip()
+    text = re.sub(r"^[✅✔☑\ufe0f\s]+", "", text)
+    if not text or _NO_ANSWER.match(text):
+        return ""
+    return text
 
 
 def call_from_native_tool_calls(message):
@@ -396,6 +411,7 @@ def run_task(task, emit, approve=None):
         {"role": "user", "content": task},
     ]
 
+    nudged = False
     for step in range(MAX_STEPS):
         try:
             message = call_model(messages)
@@ -410,7 +426,27 @@ def run_task(task, emit, approve=None):
         call = parse_tool_call(content) or call_from_native_tool_calls(message)
 
         if not call:
-            emit("final", content.strip())
+            answer = clean_answer(content)
+            if answer:
+                emit("final", answer)
+                return 0
+            if not nudged and step + 1 < MAX_STEPS:
+                nudged = True
+                emit("retry")
+                messages.append(
+                    {"role": "assistant", "content": content or "(no reply)"}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your reply contained no tool call and no answer. "
+                            "Answer the task in plain text, or call a tool."
+                        ),
+                    }
+                )
+                continue
+            emit("empty")
             return 0
 
         emit("call", step + 1, call["name"], json.dumps(call["arguments"]))
@@ -443,6 +479,10 @@ def cli_emit(kind, *args):
         print("    -> " + preview(args[0]))
     elif kind == "final":
         print("✅ " + args[0])
+    elif kind == "empty":
+        print("⚠️  model returned no answer", file=sys.stderr)
+    elif kind == "retry":
+        print("⚠️  model returned no answer — retrying", file=sys.stderr)
     elif kind == "error":
         print("ERROR: %s" % args[0], file=sys.stderr)
     elif kind == "maxsteps":
